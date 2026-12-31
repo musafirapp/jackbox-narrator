@@ -24,9 +24,13 @@ export interface NarratorVars {
   truthCount?: number;
 }
 
+export type VoiceEngineStatus = 'loading' | 'ready' | 'fallback';
+
 export interface NarratorOptions {
-  /** Enable browser Web Speech API voice output (default: true) */
+  /** Enable voice output (default: true) */
   voiceEnabled?: boolean;
+  /** Use in-browser Kokoro-82M open-source neural male voices (default: true on TV) */
+  neuralVoice?: boolean;
   /** Allow adult/swear humor like "shit", "bullshit", "damn" (default: true) */
   allowVulgarity?: boolean;
   /** Lock to a specific persona or omit to randomly pick one of the 6 male personas */
@@ -35,6 +39,8 @@ export interface NarratorOptions {
   onSubtitle?: (line: string, persona: PersonaProfile) => void;
   /** Called when speech starts/ends (great for ducking background music!) */
   onSpeakingChange?: (speaking: boolean) => void;
+  /** Reports neural TTS model download/ready status */
+  onVoiceStatus?: (status: VoiceEngineStatus, progressPct?: number) => void;
 }
 
 const FEMALE_VOICE_HINTS =
@@ -42,6 +48,49 @@ const FEMALE_VOICE_HINTS =
 
 const MALE_VOICE_HINTS =
   /\b(male|andrew|brian|guy|christopher|ryan|william|david|mark|alex|daniel|arthur|oliver|george|stefan|conrad|james|eric|roger|steffan|thomas|liam|mitchell|wayne|sean)\b/i;
+
+interface KokoroInstance {
+  generate: (
+    text: string,
+    options?: { voice?: string; speed?: number }
+  ) => Promise<{ toBlob: () => Blob }>;
+}
+
+// Singleton shared across all TV game screens so the neural model loads ONCE and stays cached!
+let sharedKokoro: KokoroInstance | null = null;
+let kokoroPromise: Promise<KokoroInstance | null> | null = null;
+let kokoroFailed = false;
+
+async function loadSharedKokoro(
+  onProgress?: (pct: number) => void
+): Promise<KokoroInstance | null> {
+  if (sharedKokoro) return sharedKokoro;
+  if (kokoroFailed || typeof window === 'undefined') return null;
+  if (kokoroPromise) return kokoroPromise;
+
+  kokoroPromise = (async () => {
+    try {
+      const mod = await import('kokoro-js');
+      const tts = await mod.KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
+        dtype: 'q8',
+        device: 'wasm',
+        progress_callback: (info: { status?: string; progress?: number }) => {
+          if (typeof info.progress === 'number') {
+            onProgress?.(Math.min(99, Math.round(info.progress)));
+          }
+        },
+      });
+      sharedKokoro = tts as unknown as KokoroInstance;
+      return sharedKokoro;
+    } catch (err) {
+      console.warn('Kokoro neural TTS unavailable, using browser male voice fallback:', err);
+      kokoroFailed = true;
+      return null;
+    }
+  })();
+
+  return kokoroPromise;
+}
 
 export class PartyNarrator {
   private shuffleBags = new Map<string, string[]>();
@@ -51,20 +100,36 @@ export class PartyNarrator {
   private speaking = false;
   private currentPersona: PersonaProfile;
   private voices: SpeechSynthesisVoice[] = [];
-  private options: Required<Pick<NarratorOptions, 'voiceEnabled'>> &
-    Pick<NarratorOptions, 'onSubtitle' | 'onSpeakingChange'>;
+  private activeAudio: HTMLAudioElement | null = null;
+  private neuralQueue: Array<{ text: string; persona: PersonaProfile }> = [];
+  private processingQueue = false;
+  private options: Required<Pick<NarratorOptions, 'voiceEnabled' | 'neuralVoice'>> &
+    Pick<NarratorOptions, 'onSubtitle' | 'onSpeakingChange' | 'onVoiceStatus'>;
 
   constructor(options: NarratorOptions = {}) {
     this.options = {
       voiceEnabled: options.voiceEnabled ?? true,
+      neuralVoice: options.neuralVoice ?? true,
       onSubtitle: options.onSubtitle,
       onSpeakingChange: options.onSpeakingChange,
+      onVoiceStatus: options.onVoiceStatus,
     };
     this.allowVulgarity = options.allowVulgarity ?? true;
     const chosenId =
       options.persona || PERSONA_IDS[Math.floor(Math.random() * PERSONA_IDS.length)];
     this.currentPersona = PERSONAS[chosenId];
     this.initVoices();
+
+    if (this.options.voiceEnabled && this.options.neuralVoice && typeof window !== 'undefined') {
+      if (sharedKokoro) {
+        this.options.onVoiceStatus?.('ready', 100);
+      } else {
+        this.options.onVoiceStatus?.('loading', 5);
+        loadSharedKokoro((pct) => this.options.onVoiceStatus?.('loading', pct)).then((tts) => {
+          this.options.onVoiceStatus?.(tts ? 'ready' : 'fallback', tts ? 100 : 0);
+        });
+      }
+    }
   }
 
   private initVoices() {
@@ -80,7 +145,6 @@ export class PartyNarrator {
     return this.currentPersona;
   }
 
-  /** Randomly rotate to a fresh celebrity persona (e.g. at the start of a new game or round) */
   public randomizePersona(excludeCurrent = true): PersonaProfile {
     const pool = excludeCurrent
       ? PERSONA_IDS.filter((id) => id !== this.currentPersona.id)
@@ -104,6 +168,49 @@ export class PartyNarrator {
     this.allowVulgarity = allow;
   }
 
+  public isSpeaking(): boolean {
+    return this.speaking || this.processingQueue || this.neuralQueue.length > 0;
+  }
+
+  public stop() {
+    this.neuralQueue = [];
+    if (this.activeAudio) {
+      this.activeAudio.pause();
+      this.activeAudio = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    this.speaking = false;
+    this.processingQueue = false;
+    this.options.onSpeakingChange?.(false);
+  }
+
+  public getPhraseCapacity(): number {
+    return getTotalPhraseCount();
+  }
+
+  public nudgeSlowPlayer(playerName: string): string {
+    const prev = this.slowCounts.get(playerName) || 0;
+    this.slowCounts.set(playerName, prev + 1);
+    const event: NarratorEvent = prev >= 1 ? 'slow_player_repeat' : 'slow_player';
+    return this.say(event, { player: playerName });
+  }
+
+  public say(
+    event: NarratorEvent,
+    vars: NarratorVars = {},
+    interrupt = false
+  ): string {
+    const line = this.drawFromShuffleBag(this.currentPersona, event, vars);
+    if (!line) return '';
+    this.options.onSubtitle?.(line, this.currentPersona);
+    if (this.options.voiceEnabled && !this.muted) {
+      this.speak(line, this.currentPersona, interrupt);
+    }
+    return line;
+  }
+
   private sanitizeIfClean(text: string): string {
     if (this.allowVulgarity) return text;
     return text
@@ -119,49 +226,6 @@ export class PartyNarrator {
       .replace(/\bass\b/gi, 'butt');
   }
 
-  public isSpeaking(): boolean {
-    return this.speaking;
-  }
-
-  public stop() {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
-    this.speaking = false;
-    this.options.onSpeakingChange?.(false);
-  }
-
-  public getPhraseCapacity(): number {
-    return getTotalPhraseCount();
-  }
-
-  /** Intelligently calls out a player who is lagging behind, escalating on repeat offenses */
-  public nudgeSlowPlayer(playerName: string): string {
-    const prev = this.slowCounts.get(playerName) || 0;
-    this.slowCounts.set(playerName, prev + 1);
-    const event: NarratorEvent = prev >= 1 ? 'slow_player_repeat' : 'slow_player';
-    return this.say(event, { player: playerName });
-  }
-
-  /**
-   * Generate a fresh, non-repeating line in the active celebrity persona's voice.
-   * By default, `interrupt = false` lets the current line finish if still speaking (prevents cutoffs!),
-   * while `interrupt = true` is used for major phase transitions.
-   */
-  public say(
-    event: NarratorEvent,
-    vars: NarratorVars = {},
-    interrupt = false
-  ): string {
-    const line = this.drawFromShuffleBag(this.currentPersona, event, vars);
-    if (!line) return '';
-    this.options.onSubtitle?.(line, this.currentPersona);
-    if (this.options.voiceEnabled && !this.muted) {
-      this.speak(line, this.currentPersona, interrupt);
-    }
-    return line;
-  }
-
   private fillTemplate(template: string, vars: NarratorVars): string {
     return template.replace(/\{(\w+)\}/g, (_match, key: string) => {
       const val = vars[key as keyof NarratorVars];
@@ -169,7 +233,6 @@ export class PartyNarrator {
     });
   }
 
-  /** True shuffle-bag: exhausts every line for this (persona, event) before any line can repeat! */
   private drawFromShuffleBag(
     persona: PersonaProfile,
     event: NarratorEvent,
@@ -190,25 +253,84 @@ export class PartyNarrator {
     return this.sanitizeIfClean(this.fillTemplate(raw, vars).replace(/\s+/g, ' ').trim());
   }
 
-  /** Select the most natural-sounding MALE voice matching the persona's accent */
+  private speak(text: string, persona: PersonaProfile, interrupt: boolean) {
+    if (typeof window === 'undefined') return;
+
+    // Prefer studio-quality Kokoro-82M neural male voices once loaded!
+    if (this.options.neuralVoice && sharedKokoro) {
+      if (interrupt) {
+        this.neuralQueue = [];
+        if (this.activeAudio) {
+          this.activeAudio.pause();
+          this.activeAudio = null;
+        }
+      }
+      this.neuralQueue.push({ text, persona });
+      this.drainNeuralQueue();
+      return;
+    }
+
+    // Immediate fallback while neural model finishes downloading on first visit
+    this.speakBrowserFallback(text, persona, interrupt);
+  }
+
+  private async drainNeuralQueue() {
+    if (this.processingQueue || !sharedKokoro) return;
+    this.processingQueue = true;
+
+    while (this.neuralQueue.length > 0 && !this.muted) {
+      const next = this.neuralQueue.shift();
+      if (!next) break;
+      try {
+        this.speaking = true;
+        this.options.onSpeakingChange?.(true);
+        const audioOut = await sharedKokoro.generate(next.text, {
+          voice: next.persona.kokoroVoice,
+          speed: next.persona.rate,
+        });
+        if (this.muted) break;
+
+        const blob = audioOut.toBlob();
+        const url = URL.createObjectURL(blob);
+        await new Promise<void>((resolve) => {
+          const el = new Audio(url);
+          el.volume = 1.0;
+          this.activeAudio = el;
+          const finish = () => {
+            URL.revokeObjectURL(url);
+            if (this.activeAudio === el) this.activeAudio = null;
+            resolve();
+          };
+          el.onended = finish;
+          el.onerror = finish;
+          el.play().catch(finish);
+        });
+      } catch {
+        this.speakBrowserFallback(next.text, next.persona, false);
+      }
+    }
+
+    this.speaking = false;
+    this.processingQueue = false;
+    this.options.onSpeakingChange?.(false);
+  }
+
   private pickMaleVoice(persona: PersonaProfile): SpeechSynthesisVoice | null {
     if (!this.voices.length && typeof window !== 'undefined' && 'speechSynthesis' in window) {
       this.voices = window.speechSynthesis.getVoices();
     }
     if (!this.voices.length) return null;
 
-    // Filter out clearly female voices first
     const nonFemale = this.voices.filter((v) => !FEMALE_VOICE_HINTS.test(v.name));
     const malePool = nonFemale.filter((v) => MALE_VOICE_HINTS.test(v.name));
-    const candidates = malePool.length > 0 ? malePool : nonFemale.length > 0 ? nonFemale : this.voices;
+    const candidates =
+      malePool.length > 0 ? malePool : nonFemale.length > 0 ? nonFemale : this.voices;
 
-    // 1. Exact persona voice hint match (prefers Microsoft Natural / Google voices)
     for (const hint of persona.voiceHints) {
       const hit = candidates.find((v) => hint.test(v.name));
       if (hit) return hit;
     }
 
-    // 2. Match persona's preferred accent/locale (e.g. en-GB for Attenborough, en-AU for Hemsworth)
     for (const lang of persona.preferredLangs) {
       const byLang = candidates.find((v) =>
         v.lang.toLowerCase().startsWith(lang.toLowerCase())
@@ -216,17 +338,14 @@ export class PartyNarrator {
       if (byLang) return byLang;
     }
 
-    // 3. Any English male voice
     const enMale = candidates.find((v) => v.lang.toLowerCase().startsWith('en'));
     return enMale || candidates[0];
   }
 
-  private speak(text: string, persona: PersonaProfile, interrupt: boolean) {
+  private speakBrowserFallback(text: string, persona: PersonaProfile, interrupt: boolean) {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     try {
-      if (interrupt) {
-        window.speechSynthesis.cancel();
-      }
+      if (interrupt) window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
       const voice = this.pickMaleVoice(persona);
       if (voice) utter.voice = voice;
