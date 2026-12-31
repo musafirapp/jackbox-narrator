@@ -1,4 +1,11 @@
-import { PHRASE_BANK, getTotalPhraseCount, type NarratorEvent } from './phrases';
+import {
+  PERSONAS,
+  PERSONA_IDS,
+  getTotalPhraseCount,
+  type NarratorEvent,
+  type PersonaId,
+  type PersonaProfile,
+} from './phrases';
 
 export interface NarratorVars {
   player?: string;
@@ -20,50 +27,68 @@ export interface NarratorVars {
 export interface NarratorOptions {
   /** Enable browser Web Speech API voice output (default: true) */
   voiceEnabled?: boolean;
-  /** Speech rate 0.8 - 1.3 (default: 1.07 for upbeat game-show host) */
-  rate?: number;
-  /** Speech pitch 0.8 - 1.3 (default: 1.05) */
-  pitch?: number;
-  /** Called whenever a new line is generated (great for TV subtitles!) */
-  onSubtitle?: (line: string) => void;
+  /** Lock to a specific persona or omit to randomly pick one of the 6 male personas */
+  persona?: PersonaId;
+  /** Called whenever a new line is generated (includes active persona info for TV subtitles!) */
+  onSubtitle?: (line: string, persona: PersonaProfile) => void;
   /** Called when speech starts/ends (great for ducking background music!) */
   onSpeakingChange?: (speaking: boolean) => void;
 }
 
+const FEMALE_VOICE_HINTS =
+  /\b(female|samantha|victoria|karen|zira|aria|jenny|sara|hazel|susan|heera|kate|moira|tessa|fiona|veena|ava|allison|serena|martha|claire|linda|catherine|sonia|libby|natasha|freya|emily|eva|katja|hedda)\b/i;
+
+const MALE_VOICE_HINTS =
+  /\b(male|andrew|brian|guy|christopher|ryan|william|david|mark|alex|daniel|arthur|oliver|george|stefan|conrad|james|eric|roger|steffan|thomas|liam|mitchell|wayne|sean)\b/i;
+
 export class PartyNarrator {
-  private spokenHistory = new Set<string>();
+  private shuffleBags = new Map<string, string[]>();
   private slowCounts = new Map<string, number>();
   private muted = false;
-  private options: Required<Pick<NarratorOptions, 'voiceEnabled' | 'rate' | 'pitch'>> &
+  private speaking = false;
+  private currentPersona: PersonaProfile;
+  private voices: SpeechSynthesisVoice[] = [];
+  private options: Required<Pick<NarratorOptions, 'voiceEnabled'>> &
     Pick<NarratorOptions, 'onSubtitle' | 'onSpeakingChange'>;
-  private preferredVoice: SpeechSynthesisVoice | null = null;
 
   constructor(options: NarratorOptions = {}) {
     this.options = {
       voiceEnabled: options.voiceEnabled ?? true,
-      rate: options.rate ?? 1.07,
-      pitch: options.pitch ?? 1.05,
       onSubtitle: options.onSubtitle,
       onSpeakingChange: options.onSpeakingChange,
     };
-    this.initVoice();
+    const chosenId =
+      options.persona || PERSONA_IDS[Math.floor(Math.random() * PERSONA_IDS.length)];
+    this.currentPersona = PERSONAS[chosenId];
+    this.initVoices();
   }
 
-  private initVoice() {
+  private initVoices() {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    const pickVoice = () => {
-      const voices = window.speechSynthesis.getVoices();
-      if (!voices.length) return;
-      const en = voices.filter((v) => v.lang.toLowerCase().startsWith('en'));
-      // Prefer expressive natural voices (Google US/UK, Microsoft Guy/Aria, Samantha/Daniel)
-      this.preferredVoice =
-        en.find((v) => /google us english|microsoft guy|microsoft aria|natural/i.test(v.name)) ||
-        en.find((v) => /google uk|daniel|samantha|david|zira/i.test(v.name)) ||
-        en[0] ||
-        voices[0];
+    const load = () => {
+      this.voices = window.speechSynthesis.getVoices();
     };
-    pickVoice();
-    window.speechSynthesis.onvoiceschanged = pickVoice;
+    load();
+    window.speechSynthesis.onvoiceschanged = load;
+  }
+
+  public getPersona(): PersonaProfile {
+    return this.currentPersona;
+  }
+
+  /** Randomly rotate to a fresh celebrity persona (e.g. at the start of a new game or round) */
+  public randomizePersona(excludeCurrent = true): PersonaProfile {
+    const pool = excludeCurrent
+      ? PERSONA_IDS.filter((id) => id !== this.currentPersona.id)
+      : PERSONA_IDS;
+    const nextId = pool[Math.floor(Math.random() * pool.length)];
+    this.currentPersona = PERSONAS[nextId];
+    return this.currentPersona;
+  }
+
+  public setPersona(id: PersonaId): PersonaProfile {
+    this.currentPersona = PERSONAS[id];
+    return this.currentPersona;
   }
 
   public setMuted(muted: boolean) {
@@ -71,10 +96,15 @@ export class PartyNarrator {
     if (muted) this.stop();
   }
 
+  public isSpeaking(): boolean {
+    return this.speaking;
+  }
+
   public stop() {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
+    this.speaking = false;
     this.options.onSpeakingChange?.(false);
   }
 
@@ -90,12 +120,21 @@ export class PartyNarrator {
     return this.say(event, { player: playerName });
   }
 
-  /** Generate a fresh, non-repeating contextual line and speak it */
-  public say(event: NarratorEvent, vars: NarratorVars = {}): string {
-    const line = this.pickLine(event, vars);
-    this.options.onSubtitle?.(line);
+  /**
+   * Generate a fresh, non-repeating line in the active celebrity persona's voice.
+   * By default, `interrupt = false` lets the current line finish if still speaking (prevents cutoffs!),
+   * while `interrupt = true` is used for major phase transitions.
+   */
+  public say(
+    event: NarratorEvent,
+    vars: NarratorVars = {},
+    interrupt = false
+  ): string {
+    const line = this.drawFromShuffleBag(this.currentPersona, event, vars);
+    if (!line) return '';
+    this.options.onSubtitle?.(line, this.currentPersona);
     if (this.options.voiceEnabled && !this.muted) {
-      this.speak(line);
+      this.speak(line, this.currentPersona, interrupt);
     }
     return line;
   }
@@ -107,57 +146,95 @@ export class PartyNarrator {
     });
   }
 
-  private pickLine(event: NarratorEvent, vars: NarratorVars): string {
-    const matrix = PHRASE_BANK[event];
-    if (!matrix) return '';
-
-    const hasCombo = Boolean(matrix.openers?.length && matrix.cores?.length && matrix.closers?.length);
-
-    for (let attempt = 0; attempt < 25; attempt++) {
-      let raw: string;
-      // 40% chance signature one-liner, 60% chance combinatorial 3-part matrix
-      if (!hasCombo || Math.random() < 0.4) {
-        raw = matrix.singles[Math.floor(Math.random() * matrix.singles.length)];
-      } else {
-        const o = matrix.openers![Math.floor(Math.random() * matrix.openers!.length)];
-        const c = matrix.cores![Math.floor(Math.random() * matrix.cores!.length)];
-        const cl = matrix.closers![Math.floor(Math.random() * matrix.closers!.length)];
-        raw = `${o} ${c} ${cl}`;
+  /** True shuffle-bag: exhausts every line for this (persona, event) before any line can repeat! */
+  private drawFromShuffleBag(
+    persona: PersonaProfile,
+    event: NarratorEvent,
+    vars: NarratorVars
+  ): string {
+    const key = `${persona.id}:${event}`;
+    let bag = this.shuffleBags.get(key);
+    if (!bag || bag.length === 0) {
+      const source = persona.lines[event] || [];
+      bag = [...source];
+      for (let i = bag.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [bag[i], bag[j]] = [bag[j], bag[i]];
       }
-
-      const filled = this.fillTemplate(raw, vars).replace(/\s+/g, ' ').trim();
-      if (!this.spokenHistory.has(filled)) {
-        this.spokenHistory.add(filled);
-        if (this.spokenHistory.size > 400) {
-          // Keep memory bounded while avoiding recent repeats
-          const first = this.spokenHistory.values().next().value;
-          if (first) this.spokenHistory.delete(first);
-        }
-        return filled;
-      }
+      this.shuffleBags.set(key, bag);
     }
-
-    const fallback = matrix.singles[0] || '';
-    return this.fillTemplate(fallback, vars).trim();
+    const raw = bag.pop() || '';
+    return this.fillTemplate(raw, vars).replace(/\s+/g, ' ').trim();
   }
 
-  private speak(text: string) {
+  /** Select the most natural-sounding MALE voice matching the persona's accent */
+  private pickMaleVoice(persona: PersonaProfile): SpeechSynthesisVoice | null {
+    if (!this.voices.length && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      this.voices = window.speechSynthesis.getVoices();
+    }
+    if (!this.voices.length) return null;
+
+    // Filter out clearly female voices first
+    const nonFemale = this.voices.filter((v) => !FEMALE_VOICE_HINTS.test(v.name));
+    const malePool = nonFemale.filter((v) => MALE_VOICE_HINTS.test(v.name));
+    const candidates = malePool.length > 0 ? malePool : nonFemale.length > 0 ? nonFemale : this.voices;
+
+    // 1. Exact persona voice hint match (prefers Microsoft Natural / Google voices)
+    for (const hint of persona.voiceHints) {
+      const hit = candidates.find((v) => hint.test(v.name));
+      if (hit) return hit;
+    }
+
+    // 2. Match persona's preferred accent/locale (e.g. en-GB for Attenborough, en-AU for Hemsworth)
+    for (const lang of persona.preferredLangs) {
+      const byLang = candidates.find((v) =>
+        v.lang.toLowerCase().startsWith(lang.toLowerCase())
+      );
+      if (byLang) return byLang;
+    }
+
+    // 3. Any English male voice
+    const enMale = candidates.find((v) => v.lang.toLowerCase().startsWith('en'));
+    return enMale || candidates[0];
+  }
+
+  private speak(text: string, persona: PersonaProfile, interrupt: boolean) {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     try {
-      window.speechSynthesis.cancel();
+      if (interrupt) {
+        window.speechSynthesis.cancel();
+      }
       const utter = new SpeechSynthesisUtterance(text);
-      if (this.preferredVoice) utter.voice = this.preferredVoice;
-      utter.rate = this.options.rate;
-      utter.pitch = this.options.pitch;
+      const voice = this.pickMaleVoice(persona);
+      if (voice) utter.voice = voice;
+      utter.rate = persona.rate;
+      utter.pitch = persona.pitch;
       utter.volume = 1.0;
-      utter.onstart = () => this.options.onSpeakingChange?.(true);
-      utter.onend = () => this.options.onSpeakingChange?.(false);
-      utter.onerror = () => this.options.onSpeakingChange?.(false);
+      utter.onstart = () => {
+        this.speaking = true;
+        this.options.onSpeakingChange?.(true);
+      };
+      utter.onend = () => {
+        this.speaking = false;
+        this.options.onSpeakingChange?.(false);
+      };
+      utter.onerror = () => {
+        this.speaking = false;
+        this.options.onSpeakingChange?.(false);
+      };
       window.speechSynthesis.speak(utter);
     } catch {
+      this.speaking = false;
       this.options.onSpeakingChange?.(false);
     }
   }
 }
 
-export { type NarratorEvent, getTotalPhraseCount } from './phrases';
+export {
+  PERSONAS,
+  PERSONA_IDS,
+  getTotalPhraseCount,
+  type NarratorEvent,
+  type PersonaId,
+  type PersonaProfile,
+} from './phrases';
