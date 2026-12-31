@@ -31,6 +31,8 @@ export interface PersonaProfile {
   id: PersonaId;
   name: string;
   emoji: string;
+  /** Kokoro-82M studio neural male voice ID */
+  kokoroVoice: 'am_onyx' | 'am_michael' | 'bm_lewis' | 'bm_george' | 'am_puck' | 'am_fenrir';
   /** Preferred voice locales in order (male voices prioritized) */
   preferredLangs: string[];
   /** Preferred natural male voice name patterns */
@@ -46,6 +48,7 @@ export const PERSONAS: Record<PersonaId, PersonaProfile> = {
     id: 'morgan',
     name: 'Morgan Freeman',
     emoji: '🎙️',
+    kokoroVoice: 'am_onyx',
     preferredLangs: ['en-US', 'en-GB'],
     voiceHints: [/microsoft andrew|microsoft brian|microsoft guy|google us english|alex|david|mark/i],
     rate: 0.9,
@@ -147,6 +150,7 @@ export const PERSONAS: Record<PersonaId, PersonaProfile> = {
     id: 'rdj',
     name: 'Robert Downey Jr.',
     emoji: '🕶️',
+    kokoroVoice: 'am_michael',
     preferredLangs: ['en-US'],
     voiceHints: [/microsoft christopher|microsoft guy|microsoft andrew|google us english|alex|david/i],
     rate: 1.13,
@@ -247,6 +251,7 @@ export const PERSONAS: Record<PersonaId, PersonaProfile> = {
     id: 'hemsworth',
     name: 'Chris Hemsworth',
     emoji: '⚡',
+    kokoroVoice: 'bm_lewis',
     preferredLangs: ['en-AU', 'en-GB', 'en-US'],
     voiceHints: [/microsoft william|microsoft ryan|google uk english male|karen|gordon|daniel/i],
     rate: 1.03,
@@ -342,6 +347,7 @@ export const PERSONAS: Record<PersonaId, PersonaProfile> = {
     id: 'attenborough',
     name: 'David Attenborough',
     emoji: '🌿',
+    kokoroVoice: 'bm_george',
     preferredLangs: ['en-GB', 'en-AU', 'en-US'],
     voiceHints: [/microsoft ryan|google uk english male|daniel|arthur|oliver|george/i],
     rate: 0.92,
@@ -437,6 +443,7 @@ export const PERSONAS: Record<PersonaId, PersonaProfile> = {
     id: 'patrick',
     name: 'Patrick Star',
     emoji: '⭐',
+    kokoroVoice: 'am_puck',
     preferredLangs: ['en-US'],
     voiceHints: [/microsoft david|microsoft mark|microsoft guy|google us english|alex/i],
     rate: 0.87,
@@ -532,6 +539,7 @@ export const PERSONAS: Record<PersonaId, PersonaProfile> = {
     id: 'arnold',
     name: 'Arnold Schwarzenegger',
     emoji: '💪',
+    kokoroVoice: 'am_fenrir',
     preferredLangs: ['de-DE', 'en-GB', 'en-US'],
     voiceHints: [/microsoft stefan|microsoft conrad|microsoft david|microsoft mark|google deutsch|daniel/i],
     rate: 0.94,
