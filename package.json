@@ -1,0 +1,9 @@
+{
+  "name": "jackbox-narrator",
+  "version": "1.0.0",
+  "description": "An intelligent, sarcastic, context-aware party-game narrator engine (like Jackbox Party Pack) with 10,000+ combinatorial spoken phrases and zero AI API costs.",
+  "type": "module",
+  "main": "src/narrator.ts",
+  "keywords": ["jackbox", "fibbage", "narrator", "party-game", "tts", "web-speech-api"],
+  "license": "MIT"
+}
