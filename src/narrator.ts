@@ -27,6 +27,8 @@ export interface NarratorVars {
 export interface NarratorOptions {
   /** Enable browser Web Speech API voice output (default: true) */
   voiceEnabled?: boolean;
+  /** Allow adult/swear humor like "shit", "bullshit", "damn" (default: true) */
+  allowVulgarity?: boolean;
   /** Lock to a specific persona or omit to randomly pick one of the 6 male personas */
   persona?: PersonaId;
   /** Called whenever a new line is generated (includes active persona info for TV subtitles!) */
@@ -45,6 +47,7 @@ export class PartyNarrator {
   private shuffleBags = new Map<string, string[]>();
   private slowCounts = new Map<string, number>();
   private muted = false;
+  private allowVulgarity = true;
   private speaking = false;
   private currentPersona: PersonaProfile;
   private voices: SpeechSynthesisVoice[] = [];
@@ -57,6 +60,7 @@ export class PartyNarrator {
       onSubtitle: options.onSubtitle,
       onSpeakingChange: options.onSpeakingChange,
     };
+    this.allowVulgarity = options.allowVulgarity ?? true;
     const chosenId =
       options.persona || PERSONA_IDS[Math.floor(Math.random() * PERSONA_IDS.length)];
     this.currentPersona = PERSONAS[chosenId];
@@ -94,6 +98,25 @@ export class PartyNarrator {
   public setMuted(muted: boolean) {
     this.muted = muted;
     if (muted) this.stop();
+  }
+
+  public setAllowVulgarity(allow: boolean) {
+    this.allowVulgarity = allow;
+  }
+
+  private sanitizeIfClean(text: string): string {
+    if (this.allowVulgarity) return text;
+    return text
+      .replace(/\bshitting the bed\b/gi, 'completely fumbling it')
+      .replace(/\bhorse shit\b/gi, 'baloney')
+      .replace(/\bshitshow\b/gi, 'disaster')
+      .replace(/\bbullshit\b/gi, 'nonsense')
+      .replace(/\bbloody hell\b/gi, 'crikey')
+      .replace(/\bbloody\b/gi, 'total')
+      .replace(/\bshit\b/gi, 'nonsense')
+      .replace(/\bdamn\b/gi, 'darn')
+      .replace(/\bhell\b/gi, 'heck')
+      .replace(/\bass\b/gi, 'butt');
   }
 
   public isSpeaking(): boolean {
@@ -164,7 +187,7 @@ export class PartyNarrator {
       this.shuffleBags.set(key, bag);
     }
     const raw = bag.pop() || '';
-    return this.fillTemplate(raw, vars).replace(/\s+/g, ' ').trim();
+    return this.sanitizeIfClean(this.fillTemplate(raw, vars).replace(/\s+/g, ' ').trim());
   }
 
   /** Select the most natural-sounding MALE voice matching the persona's accent */
